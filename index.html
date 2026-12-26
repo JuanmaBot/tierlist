@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tier list en vivo</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<style>
+:root{color-scheme:light dark;--bg:#eef0fb;--card:#fff;--ink:#1c1b3a;--acc:#5b3df5}
+@media(prefers-color-scheme:dark){:root{--bg:#17162b;--card:#24223f;--ink:#f0efff;--acc:#8d76ff}}
+body{margin:0 auto;max-width:760px;padding:16px;font:16px system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+h1{margin:0 0 12px;font-weight:900}
+button,input,textarea{font:inherit;border-radius:8px;padding:10px 14px;border:2px solid var(--acc);background:var(--card);color:var(--ink)}
+button{cursor:pointer;font-weight:700}
+.main{background:var(--acc);color:#fff}
+.box{background:var(--card);border-radius:12px;padding:14px;margin:12px 0;text-align:center}
+.row{display:flex;background:var(--card);margin-bottom:3px;min-height:72px}
+.tag{width:84px;flex:none;display:grid;place-items:center;font-weight:900;color:#111;padding:4px;overflow-wrap:anywhere;text-align:center}
+.items{display:flex;flex-wrap:wrap;gap:3px;padding:3px}
+figure{margin:0;width:66px;font-size:11px;text-align:center;overflow-wrap:anywhere}
+figure img{width:66px;height:66px;object-fit:cover}
+#actual img{max-width:100%;max-height:280px;border-radius:8px}
+#votos{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+#votos button{color:#111;min-width:70px;border-color:transparent}
+#votos button.sel{border-color:var(--ink);outline:3px solid var(--ink)}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<h1>Tier list en vivo</h1>
+
+<div id="setup" class="box" hidden>
+  <p>Nombres de los tiers, del mejor al peor, separados por coma</p>
+  <input id="tiers" value="S, A, B, C, D" style="width:90%">
+  <p>Imágenes (el nombre del archivo queda como nombre de cada una)</p>
+  <input id="files" type="file" accept="image/*" multiple>
+  <p id="cargadas">Todavía no cargaste imágenes.</p>
+  <button class="main" id="crear">Crear sala</button>
+</div>
+
+<div id="join" class="box" hidden>
+  <input id="apodo" placeholder="Tu apodo" maxlength="20">
+  <button class="main" id="entrar">Entrar</button>
+</div>
+
+<div id="sala" hidden>
+  <div id="host" class="box" hidden>
+    <button id="copiar">Copiar link para tus amigos</button>
+    <p id="gente"></p>
+    <button class="main" id="sig"></button>
+    <button id="deshacer">Deshacer última</button>
+  </div>
+  <div class="box">
+    <div id="actual"></div>
+    <p id="estado"></p>
+    <div id="votos"></div>
+  </div>
+  <div id="board"></div>
+</div>
+<p id="error" role="alert"></p>
+
+<script>
+const $ = id => document.getElementById(id);
+const COL = ['#ff7f7f','#ffbf7f','#ffdf7f','#ffff7f','#bfff7f','#7fffff','#7fbfff','#bf7fff'];
+const sala = new URLSearchParams(location.hash.slice(1)).get('sala');
+const esHost = !sala;
+let imgs = [], S = null, peer, conn;
+// Solo el host
+let tiers = [], board = [], idx = 0, abierta = false, votos = {};
+const gente = new Map(); // conexión -> {id, nombre}
+
+const el = (tag, props = {}, ...hijos) => {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...hijos);
+  return e;
+};
+const error = t => $('error').textContent = t;
+const figura = i => el('figure', {}, el('img', {src: imgs[i].src, alt: ''}), imgs[i].nombre);
+
+function achicar(file) {
+  return new Promise((ok, mal) => {
+    const im = new Image(), url = URL.createObjectURL(file);
+    im.onload = () => {
+      const k = Math.min(1, 360 / Math.max(im.width, im.height));
+      const c = el('canvas', {width: im.width * k, height: im.height * k});
+      const g = c.getContext('2d');
+      g.fillStyle = '#fff';
+      g.fillRect(0, 0, c.width, c.height);
+      g.drawImage(im, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      ok({nombre: file.name.replace(/\.[^.]+$/, ''), src: c.toDataURL('image/jpeg', .8)});
+    };
+    im.onerror = mal;
+    im.src = url;
+  });
+}
+
+function estado(id) {
+  return {t: 'estado', tiers, board, idx, abierta,
+    n: Object.keys(votos).length, mio: votos[id] ?? null};
+}
+
+function difundir() {
+  for (const [c, p] of gente) c.send(estado(p.id));
+  S = estado('host');
+  $('gente').textContent = `Conectados (${gente.size}): ${[...gente.values()].map(p => p.nombre).join(', ')}`;
+  $('sig').textContent = abierta ? 'Cerrar votación' : 'Votar siguiente';
+  $('sig').disabled = !abierta && idx >= imgs.length;
+  $('deshacer').disabled = abierta || idx === 0;
+  pintar();
+}
+
+function votar(t) {
+  if (esHost) { if (abierta) { votos.host = t; difundir(); } }
+  else conn.send({t: 'voto', tier: t, idx: S.idx});
+}
+
+function pintar() {
+  if (!S) return;
+  const fin = !S.abierta && S.idx >= imgs.length;
+  $('actual').replaceChildren();
+  if (S.abierta && imgs[S.idx])
+    $('actual').append(el('img', {src: imgs[S.idx].src, alt: ''}), el('h2', {textContent: imgs[S.idx].nombre}));
+  $('estado').textContent = S.abierta ? `Votos: ${S.n}`
+    : fin ? '¡Tier list terminada!' : 'Esperando la próxima votación…';
+  $('votos').replaceChildren(...(S.abierta ? S.tiers.map((n, i) => {
+    const b = el('button', {textContent: n, className: S.mio === i ? 'sel' : '', onclick: () => votar(i)});
+    b.style.background = COL[i];
+    return b;
+  }) : []));
+  $('board').replaceChildren(...S.tiers.map((n, i) => {
+    const tag = el('div', {className: 'tag', textContent: n});
+    tag.style.background = COL[i];
+    return el('div', {className: 'row'}, tag, el('div', {className: 'items'}, ...S.board[i].map(figura)));
+  }));
+}
+
+$('files').onchange = async e => {
+  $('crear').disabled = true;
+  for (const f of e.target.files) {
+    try { imgs.push(await achicar(f)); } catch { error(`No pude abrir ${f.name}. Probá con JPG o PNG.`); }
+  }
+  $('cargadas').textContent = `${imgs.length} imágenes cargadas.`;
+  $('crear').disabled = false;
+  e.target.value = '';
+};
+
+$('crear').onclick = () => {
+  tiers = $('tiers').value.split(',').map(s => s.trim()).filter(Boolean).slice(0, COL.length);
+  if (tiers.length < 2 || !imgs.length) return error('Poné al menos 2 tiers y 1 imagen.');
+  board = tiers.map(() => []);
+  $('crear').disabled = true;
+  error('Creando la sala…');
+  peer = new Peer();
+  peer.on('open', id => {
+    error('');
+    $('setup').hidden = true;
+    $('sala').hidden = $('host').hidden = false;
+    $('copiar').onclick = async () => {
+      const link = location.href.split('#')[0] + '#sala=' + id;
+      try { await navigator.clipboard.writeText(link); $('copiar').textContent = 'Link copiado'; }
+      catch { prompt('Copiá este link', link); }
+    };
+    difundir();
+  });
+  peer.on('connection', c => {
+    c.on('data', m => {
+      if (m.t === 'hola') {
+        gente.set(c, {id: 'p' + m.id, nombre: String(m.nombre).slice(0, 20)});
+        c.send({t: 'imgs', imgs});
+        difundir();
+      }
+      const p = gente.get(c);
+      if (m.t === 'voto' && p && abierta && m.idx === idx && tiers[m.tier] !== undefined) {
+        votos[p.id] = m.tier;
+        difundir();
+      }
+    });
+    c.on('close', () => { gente.delete(c); difundir(); });
+  });
+  peer.on('error', e => { error('Error de conexión: ' + e.type); $('crear').disabled = false; });
+};
+
+$('sig').onclick = () => {
+  if (!abierta) { votos = {}; abierta = true; }
+  else {
+    const v = Object.values(votos);
+    if (!v.length) return error('Todavía no votó nadie.');
+    // Promedio; en empate justo gana el tier más alto
+    const t = Math.ceil(v.reduce((a, b) => a + b, 0) / v.length - .5);
+    board[t].push(idx);
+    idx++;
+    abierta = false;
+  }
+  error('');
+  difundir();
+};
+
+$('deshacer').onclick = () => {
+  idx--;
+  board = board.map(f => f.filter(i => i !== idx));
+  difundir();
+};
+
+$('entrar').onclick = () => {
+  const nombre = $('apodo').value.trim();
+  if (!nombre) return error('Escribí un apodo.');
+  let id;
+  try { id = sessionStorage.id ||= Math.random().toString(36).slice(2); }
+  catch { id = Math.random().toString(36).slice(2); }
+  $('entrar').disabled = true;
+  error('Conectando…');
+  const falla = t => { error(t); $('entrar').disabled = false; };
+  peer?.destroy();
+  peer = new Peer();
+  peer.on('error', e => falla('No pude conectar (' + e.type + '). Revisá que el host tenga la sala abierta.'));
+  peer.on('open', () => {
+    conn = peer.connect(sala, {reliable: true});
+    conn.on('open', () => conn.send({t: 'hola', id, nombre}));
+    conn.on('data', m => {
+      if (m.t === 'imgs') imgs = m.imgs;
+      else {
+        S = m;
+        error('');
+        $('join').hidden = true;
+        $('sala').hidden = false;
+        pintar();
+      }
+    });
+    conn.on('close', () => {
+      $('join').hidden = false;
+      falla('Se cortó la conexión con el host. Tocá Entrar para volver.');
+    });
+  });
+};
+
+$(esHost ? 'setup' : 'join').hidden = false;
+window.onbeforeunload = e => { if (esHost && peer) e.preventDefault(); };
+</script>
+</body>
+</html>
